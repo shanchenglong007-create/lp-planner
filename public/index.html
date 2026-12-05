@@ -1,0 +1,81 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LP Position Planner — Solana</title>
+<link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<main>
+  <h1>LP Position Planner</h1>
+  <p class="sub">For Raydium, Orca and Meteora pools: fee income vs impermanent loss, from real volume and price history — and the same pair compared across pools. Data: CoinGecko · GeckoTerminal.</p>
+
+  <section>
+    <form id="planForm">
+      <label>Token mint
+        <input id="mint" type="text" size="48" value="So11111111111111111111111111111111111111112" spellcheck="false">
+      </label>
+      <div class="presets">
+        Presets:
+        <button type="button" data-mint="So11111111111111111111111111111111111111112">SOL</button>
+        <button type="button" data-mint="EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v">USDC</button>
+        <button type="button" data-mint="DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263">BONK</button>
+        <button type="button" data-mint="JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN">JUP</button>
+      </div>
+      <label>Position size (USD)
+        <input id="position" type="number" min="10" max="1000000" step="10" value="1000">
+      </label>
+      <label>Horizon
+        <select id="days">
+          <option value="7">7 days</option>
+          <option value="30" selected>30 days</option>
+        </select>
+      </label>
+      <label>Fee override % (optional — replaces the DEX assumption)
+        <input id="fee" type="number" min="0.001" max="5" step="0.01" placeholder="e.g. 0.05">
+      </label>
+      <button type="submit">Plan it</button>
+    </form>
+    <p id="status" class="muted"></p>
+  </section>
+
+  <section>
+    <h2>Summary</h2>
+    <pre id="note" class="note">Enter a mint and press Plan it. Defaults to SOL, $1,000, 30 days.</pre>
+    <p id="generatedAt" class="muted"></p>
+  </section>
+
+  <section>
+    <h2>Pool comparison — same pair, different pools</h2>
+    <p class="muted">Ranked by net estimate (fees minus IL). Fees are extrapolated from the last 24h of volume; IL is measured from the pool's own price history. An <strong>unknown</strong> net is never ranked above a measured one.</p>
+    <table>
+      <thead><tr><th>Pool</th><th>DEX</th><th class="num">Liquidity</th><th class="num">24h volume</th><th class="num">Fee (assumed)</th><th class="num">Est. fees</th><th class="num">Price move</th><th class="num">IL</th><th class="num">Net</th><th>Verdict</th></tr></thead>
+      <tbody id="plans"><tr><td colspan="10">No plan yet.</td></tr></tbody>
+    </table>
+  </section>
+
+  <section>
+    <h2>How each number was built</h2>
+    <div id="details" class="cards"><span class="muted">No plan yet.</span></div>
+  </section>
+
+  <section>
+    <h2>Token context — CoinGecko price move</h2>
+    <p id="marketChart" class="muted">No plan yet.</p>
+  </section>
+
+  <section>
+    <h2>Assumptions — read before trusting the numbers</h2>
+    <ul id="assumptions"></ul>
+  </section>
+
+  <section>
+    <h2>Sources</h2>
+    <ul id="sources"></ul>
+    <p class="muted">Market data powered by CoinGecko. Solana pool data powered by GeckoTerminal (CoinGecko's onchain/DEX data service). Not financial advice — unknown means the feed did not report it.</p>
+  </section>
+</main>
+<script src="app.js"></script>
+</body>
+</html>
