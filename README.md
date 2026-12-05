@@ -59,10 +59,10 @@ Captured 2026-12-05 22:25 UTC from the live demo (1280×900):
 - `screenshots/04-assumptions.png` — assumptions + sources
 - `screenshots/05-sources.png` — CoinGecko token context + assumptions + sources
 
-Demo video: `demo.mp4` (150.000 s, 1280×720, h264, 25 fps, built from
-the 5 screenshots above with `scripts/make-video.sh`; captions name the
-numbers visible in the frames, verified at 15s / 75s / 135s). YouTube
-link goes here after upload (Unlisted, ≤ 3 min).
+Demo video: https://youtu.be/dMkzHN6aZVk (Unlisted, 150.000 s, 1280×720,
+h264, 25 fps, built from the 5 screenshots above with
+`scripts/make-video.sh`; captions name the numbers visible in the
+frames, verified at 15s / 75s / 135s).
 
 ## How Coingecko API is used
 

@@ -109,8 +109,8 @@
 - [x] Demo video ≤ 3 min — BUILT locally 2026-12-06 06:30 UTC:
       `demo.mp4`, 150.000 s, 1280×720, h264, 25 fps, from the 5 real
       screenshots via `scripts/make-video.sh` (captions checked at 15s /
-      75s / 135s). Still needs YouTube upload (Unlisted) by the main
-      agent — video file is local only.
+      75s / 135s). Uploaded to YouTube (Unlisted):
+      https://youtu.be/dMkzHN6aZVk, verified playable.
 - [x] 2–4 screenshots / GIFs in the README — captured 2026-12-05
       22:25 UTC, 5 shots, 1280×900, all verified against the live demo
       (IL display bug found in review — "−0.02%" instead of "−2.45%" —
