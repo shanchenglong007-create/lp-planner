@@ -46,10 +46,10 @@ const PORT = Number(process.env.PORT || 3000);
 const CG_KEY = (process.env.COINGECKO_API_KEY || '').trim();
 const CG_BASE = (process.env.COINGECKO_API_BASE || 'https://api.coingecko.com/api/v3').replace(/\/$/, '');
 const CG_IS_PRO = CG_BASE.includes('pro-api');
-const CACHE_TTL_MS = Number(process.env.CACHE_TTL_MS || 300_000);
+const CACHE_TTL_MS = Number(process.env.CACHE_TTL_MS || 600_000);
 const cache = new Map();
 
-async function fetchJson(url, { timeoutMs = 15_000, headers = {} } = {}) {
+async function fetchJsonOnce(url, { timeoutMs = 15_000, headers = {} } = {}) {
   const ctrl = new AbortController();
   const t = setTimeout(() => ctrl.abort(), timeoutMs);
   try {
@@ -57,12 +57,79 @@ async function fetchJson(url, { timeoutMs = 15_000, headers = {} } = {}) {
     const text = await res.text();
     let json = null;
     try { json = JSON.parse(text); } catch { /* keep null */ }
-    return { ok: res.ok, status: res.status, json, text: text.slice(0, 300) };
+    return { ok: res.ok, status: res.status, json, text: text.slice(0, 300), retryAfter: res.headers.get('retry-after') };
   } catch (err) {
     return { ok: false, status: 0, json: null, error: String(err?.message || err) };
   } finally {
     clearTimeout(t);
   }
+}
+
+
+// --- upstream rate-limit protection ---
+// Per-URL cache (fresh for CACHE_TTL_MS), stale-on-error fallback,
+// 60s failure cooldown, in-flight dedup, and a serial queue with
+// spacing + backoff so one page open can never burst the free
+// CoinGecko/GeckoTerminal quotas (the 429s seen 2026-12-11).
+const FAILURE_COOLDOWN_MS = 60_000;
+const UPSTREAM_MIN_INTERVAL_MS = Number(process.env.UPSTREAM_MIN_INTERVAL_MS || 2_100);
+const upstreamCache = new Map(); // url -> {at, data} | {failedAt, failure}
+const upstreamInflight = new Map();
+let upstreamChain = Promise.resolve();
+let lastUpstreamAt = 0;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function fetchJson(url, opts = {}) {
+  const entry = upstreamCache.get(url);
+  if (entry?.data && Date.now() - entry.at < CACHE_TTL_MS) return { ...entry.data, cached: true };
+  if (entry?.failedAt && Date.now() - entry.failedAt < FAILURE_COOLDOWN_MS) {
+    return entry.data ? { ...entry.data, stale: true } : entry.failure;
+  }
+  if (upstreamInflight.has(url)) return upstreamInflight.get(url);
+  const promise = (async () => {
+    const task = upstreamChain.then(async () => {
+      let result = null;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const wait = lastUpstreamAt + UPSTREAM_MIN_INTERVAL_MS - Date.now();
+        if (wait > 0) await sleep(wait);
+        lastUpstreamAt = Date.now();
+        result = await fetchJsonOnce(url, opts);
+        // 429 is NOT retried in-request: retrying only burns more quota.
+        // The 60s cooldown + 90s pre-warm retry are the backoff for 429.
+        const retryable = result.status >= 500 || result.status === 0;
+        if (result.ok || !retryable || attempt === 2) return result;
+        const retryAfterMs = Number(result.retryAfter) > 0 ? Math.min(Number(result.retryAfter) * 1000, 15_000) : 0;
+        await sleep(Math.max(retryAfterMs, attempt === 0 ? 2_000 : 5_000));
+      }
+      return result;
+    });
+    upstreamChain = task.catch(() => {});
+    const result = await task;
+    if (result.ok) {
+      upstreamCache.set(url, { at: Date.now(), data: result });
+      return result;
+    }
+    if (entry?.data) {
+      upstreamCache.set(url, { ...entry, failedAt: Date.now() });
+      return { ...entry.data, stale: true };
+    }
+    upstreamCache.set(url, { failedAt: Date.now(), failure: result });
+    return result;
+  })().finally(() => upstreamInflight.delete(url));
+  upstreamInflight.set(url, promise);
+  return promise;
+}
+
+// Pre-warm the default view so judges get data immediately, keep it
+// refreshed every CACHE_TTL_MS, and retry sooner (90s, capped) while
+// the main data is still incomplete after an upstream 429.
+function scheduleWarm(build, isComplete, attempt = 0) {
+  (async () => {
+    let complete = false;
+    try { complete = isComplete(await build()); } catch { /* retry below */ }
+    const delay = complete || attempt >= 20 ? CACHE_TTL_MS : 90_000;
+    setTimeout(() => scheduleWarm(build, isComplete, complete ? 0 : attempt + 1), delay).unref();
+  })();
 }
 
 const MINT_RE = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
@@ -80,10 +147,18 @@ function parseInputs(url) {
   return { mint, positionUsd, days, feeOverridePct };
 }
 
-async function buildPlan({ mint, positionUsd, days, feeOverridePct }) {
-  const key = `${mint}|${positionUsd}|${days}|${feeOverridePct ?? ''}`;
+const buildInflight = new Map();
+async function buildPlan(inputs) {
+  const key = `${inputs.mint}|${inputs.positionUsd}|${inputs.days}|${inputs.feeOverridePct ?? ''}`;
   const cached = cache.get(key);
-  if (cached && Date.now() - cached.at < CACHE_TTL_MS) return cached.data;
+  if (cached && Date.now() - cached.at < cached.ttl) return cached.data;
+  if (buildInflight.has(key)) return buildInflight.get(key);
+  const promise = buildPlanFresh(inputs, key).finally(() => buildInflight.delete(key));
+  buildInflight.set(key, promise);
+  return promise;
+}
+
+async function buildPlanFresh({ mint, positionUsd, days, feeOverridePct }, key) {
 
   const sources = [];
   const cgHeaders = CG_KEY ? (CG_IS_PRO ? { 'x-cg-pro-api-key': CG_KEY } : { 'x-cg-demo-api-key': CG_KEY }) : {};
@@ -99,14 +174,14 @@ async function buildPlan({ mint, positionUsd, days, feeOverridePct }) {
     const a = tokenRes.json.data.attributes;
     token.name = a.name || null;
     token.symbol = a.symbol || null;
-    sources.push({ name: 'GeckoTerminal token (Solana, no key)', ok: true });
+    sources.push({ name: 'GeckoTerminal token (Solana, no key)', ok: true, ...(tokenRes.stale ? { stale: true } : {}) });
   } else {
     sources.push({ name: 'GeckoTerminal token', ok: false, status: tokenRes.status, detail: tokenRes.json?.errors?.[0]?.detail || tokenRes.error || tokenRes.text || 'no data' });
   }
   if (infoRes.ok && infoRes.json?.data?.attributes) {
     const a = infoRes.json.data.attributes;
     if (a.coingecko_coin_id) token.coingeckoCoinId = a.coingecko_coin_id;
-    sources.push({ name: 'GeckoTerminal token info (Solana, no key)', ok: true });
+    sources.push({ name: 'GeckoTerminal token info (Solana, no key)', ok: true, ...(infoRes.stale ? { stale: true } : {}) });
   } else {
     sources.push({ name: 'GeckoTerminal token info', ok: false, status: infoRes.status, detail: infoRes.json?.errors?.[0]?.detail || infoRes.error || infoRes.text || 'no data' });
   }
@@ -114,7 +189,7 @@ async function buildPlan({ mint, positionUsd, days, feeOverridePct }) {
   let pools = null;
   if (poolsRes.ok && Array.isArray(poolsRes.json?.data)) {
     pools = poolsRes.json.data;
-    sources.push({ name: 'GeckoTerminal token pools p.1 (Solana, no key)', ok: true });
+    sources.push({ name: 'GeckoTerminal token pools p.1 (Solana, no key)', ok: true, ...(poolsRes.stale ? { stale: true } : {}) });
   } else {
     sources.push({ name: 'GeckoTerminal token pools', ok: false, status: poolsRes.status, detail: poolsRes.json?.errors?.[0]?.detail || poolsRes.error || poolsRes.text || 'no data' });
   }
@@ -125,7 +200,7 @@ async function buildPlan({ mint, positionUsd, days, feeOverridePct }) {
 
   // 2) Each picked pool's own daily price history (for IL).
   const ohlcvByAddr = new Map();
-  await Promise.all(picked.map(async (p) => {
+  for (const p of picked) {
     const r = await fetchJson(
       `https://api.geckoterminal.com/api/v2/networks/solana/pools/${p.address}/ohlcv/day?aggregate=1&limit=${days + 1}`,
     );
@@ -136,8 +211,9 @@ async function buildPlan({ mint, positionUsd, days, feeOverridePct }) {
       name: `GeckoTerminal OHLCV day x${days + 1} — ${p.dex} ${p.name || p.address.slice(0, 8)}`,
       ok: r.ok,
       ...(r.ok ? {} : { status: r.status, detail: r.json?.errors?.[0]?.detail || r.error || r.text || 'no data' }),
+      ...(r.stale ? { stale: true } : {}),
     });
-  }));
+  }
 
   // 3) CoinGecko market chart for the token, as a cross-check (no key
   // needed; only possible when the feed gave us a CoinGecko coin id).
@@ -200,7 +276,8 @@ async function buildPlan({ mint, positionUsd, days, feeOverridePct }) {
     disclaimer: 'Not financial advice. Estimates only — past volume and past prices do not predict future returns. Unknown means the feed did not report it.',
   };
 
-  cache.set(key, { at: Date.now(), data });
+  const complete = plans.length > 0 && unknown.length === 0;
+  cache.set(key, { at: Date.now(), data, ttl: complete ? CACHE_TTL_MS : FAILURE_COOLDOWN_MS });
   return data;
 }
 
@@ -211,7 +288,7 @@ const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://localhost');
     if (url.pathname === '/api/health') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ ok: true, coingeckoKeyConfigured: Boolean(CG_KEY) }));
+      res.end(JSON.stringify({ ok: true, coingeckoKeyConfigured: Boolean(CG_KEY), upstreamCached: upstreamCache.size }));
       return;
     }
     if (url.pathname === '/api/plan') {
@@ -244,6 +321,12 @@ const server = http.createServer(async (req, res) => {
     res.end(JSON.stringify({ error: String(err?.message || err) }));
   }
 });
+
+// Default view in public/index.html: SOL, $1,000, 30 days.
+scheduleWarm(
+  () => buildPlan({ mint: 'So11111111111111111111111111111111111111112', positionUsd: 1000, days: 30, feeOverridePct: null }),
+  (d) => d.plans.length > 0 && d.unknownCount === 0,
+);
 
 server.listen(PORT, () => {
   console.log(`LP Position Planner running at http://localhost:${PORT}`);
